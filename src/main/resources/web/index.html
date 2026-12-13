@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Log File Analyzer</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --text:#1c2430; --muted:#667085; --line:#e4e7ec; --accent:#2f6fed;
+          --ok:#2e9e5b; --redir:#3b82c4; --warn:#d99a1e; --bad:#d64545; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#12161c; --card:#1b212a; --text:#e8ebf0; --muted:#9aa4b2; --line:#2a3240; --accent:#6b9bff;
+            --ok:#4cc27f; --redir:#6aa9e0; --warn:#e8b44a; --bad:#f06a6a; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); }
+  main { max-width:1000px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { font-size:1.6rem; margin:0 0 4px; }
+  .sub { color:var(--muted); margin:0 0 20px; }
+  .drop { border:2px dashed var(--line); border-radius:12px; padding:28px; text-align:center; background:var(--card); cursor:pointer; }
+  .drop.over { border-color:var(--accent); }
+  button { background:var(--accent); color:#fff; border:0; border-radius:8px; padding:9px 16px; font-size:.95rem; cursor:pointer; }
+  button.ghost { background:transparent; color:var(--accent); border:1px solid var(--accent); }
+  .row { display:flex; gap:10px; justify-content:center; margin-top:12px; flex-wrap:wrap; }
+  #msg { margin:14px 0 0; min-height:1.2em; color:var(--muted); text-align:center; }
+  #msg.err { color:var(--bad); }
+  #report { display:none; margin-top:24px; }
+  .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; }
+  .stat, .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; }
+  .stat b { display:block; font-size:1.5rem; }
+  .stat span { color:var(--muted); font-size:.85rem; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:12px; margin-top:12px; }
+  .card h2 { font-size:1rem; margin:0 0 10px; }
+  .bar-row { display:grid; grid-template-columns:minmax(80px,40%) 1fr auto; gap:8px; align-items:center; margin:6px 0; font-size:.88rem; }
+  .bar-row .lbl { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .track { background:var(--line); border-radius:4px; height:10px; }
+  .fill { height:100%; border-radius:4px; background:var(--accent); }
+  .s2 .fill { background:var(--ok); } .s3 .fill { background:var(--redir); }
+  .s4 .fill { background:var(--warn); } .s5 .fill { background:var(--bad); }
+  .hours { display:flex; align-items:flex-end; gap:3px; height:140px; }
+  .hours div { flex:1; background:var(--accent); border-radius:3px 3px 0 0; min-height:2px; }
+  .axis { display:flex; justify-content:space-between; color:var(--muted); font-size:.75rem; margin-top:4px; }
+  .empty { color:var(--muted); font-size:.9rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Log File Analyzer</h1>
+  <p class="sub">Upload an Apache/Nginx access log and see traffic, errors and busiest hours. Your file is only processed on this computer.</p>
+
+  <div class="drop" id="drop">
+    <div>Drag and drop a log file here</div>
+    <div class="row">
+      <button id="pick">Choose file</button>
+      <button class="ghost" id="sample">Try the sample log</button>
+    </div>
+    <input type="file" id="file" hidden>
+  </div>
+  <p id="msg"></p>
+
+  <section id="report">
+    <p class="sub" id="fname"></p>
+    <div class="stats" id="stats"></div>
+    <div class="grid">
+      <div class="card"><h2>Status codes</h2><div id="status"></div></div>
+      <div class="card"><h2>HTTP methods</h2><div id="methods"></div></div>
+      <div class="card"><h2>Top IP addresses</h2><div id="ips"></div></div>
+      <div class="card"><h2>Top requested paths</h2><div id="paths"></div></div>
+      <div class="card"><h2>Paths with errors</h2><div id="errpaths"></div></div>
+      <div class="card"><h2>Traffic by hour</h2>
+        <div class="hours" id="hours"></div>
+        <div class="axis"><span>0:00</span><span>6:00</span><span>12:00</span><span>18:00</span><span>23:00</span></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+
+function make(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;   // textContent keeps log text from being run as HTML
+  return e;
+}
+
+function setMsg(text, isErr) {
+  $('msg').textContent = text;
+  $('msg').className = isErr ? 'err' : '';
+}
+
+async function load(url, options) {
+  setMsg('Analyzing...');
+  try {
+    const res = await fetch(url, options);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Request failed');
+    render(data);
+    setMsg('');
+  } catch (err) {
+    $('report').style.display = 'none';
+    setMsg(err.message, true);
+  }
+}
+
+function upload(file) {
+  load('/analyze', { method: 'POST', headers: { 'X-File-Name': encodeURIComponent(file.name) }, body: file });
+}
+
+function formatBytes(n) {
+  if (n < 1024) return n + ' B';
+  if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+  if (n < 1073741824) return (n / 1048576).toFixed(1) + ' MB';
+  return (n / 1073741824).toFixed(2) + ' GB';
+}
+
+function bars(id, items, colorByStatus) {
+  const box = $(id);
+  box.replaceChildren();
+  if (!items.length) { box.appendChild(make('div', 'empty', 'None')); return; }
+  const max = Math.max(...items.map(i => i.count));
+  for (const item of items) {
+    const row = make('div', 'bar-row' + (colorByStatus ? ' s' + item.label[0] : ''));
+    const lbl = make('span', 'lbl', item.label);
+    lbl.title = item.label;
+    const fill = make('div', 'fill');
+    fill.style.width = Math.max(2, item.count * 100 / max) + '%';
+    const track = make('div', 'track');
+    track.appendChild(fill);
+    row.append(lbl, track, make('span', '', item.count));
+    box.appendChild(row);
+  }
+}
+
+function render(d) {
+  $('fname').textContent = 'Report for ' + d.fileName;
+  const stats = [
+    [d.totalRequests, 'Total requests'], [d.uniqueIps, 'Unique IPs'],
+    [formatBytes(d.totalBytes), 'Data transferred'],
+    [d.errorCount + ' (' + d.errorRate + '%)', 'Errors (4xx/5xx)'],
+    [d.serverErrors, 'Server errors (5xx)']
+  ];
+  if (d.skippedLines > 0) stats.push([d.skippedLines, 'Skipped lines']);
+  $('stats').replaceChildren(...stats.map(([v, l]) => {
+    const s = make('div', 'stat');
+    s.append(make('b', '', v), make('span', '', l));
+    return s;
+  }));
+  bars('status', d.status, true);
+  bars('methods', d.methods);
+  bars('ips', d.topIps);
+  bars('paths', d.topPaths);
+  bars('errpaths', d.topErrorPaths);
+  const max = Math.max(...d.hours, 1);
+  $('hours').replaceChildren(...d.hours.map((c, h) => {
+    const bar = make('div');
+    bar.style.height = (c * 100 / max) + '%';
+    bar.title = h + ':00  -  ' + c + ' requests';
+    return bar;
+  }));
+  $('report').style.display = 'block';
+}
+
+const drop = $('drop'), input = $('file');
+$('pick').onclick = e => { e.stopPropagation(); input.click(); };
+$('sample').onclick = e => { e.stopPropagation(); load('/sample'); };
+drop.onclick = () => input.click();
+input.onchange = () => { if (input.files[0]) upload(input.files[0]); input.value = ''; };
+drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
+drop.ondragleave = () => drop.classList.remove('over');
+drop.ondrop = e => {
+  e.preventDefault();
+  drop.classList.remove('over');
+  if (e.dataTransfer.files[0]) upload(e.dataTransfer.files[0]);
+};
+</script>
+</body>
+</html>
